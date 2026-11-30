@@ -29,6 +29,8 @@ Persistence is implemented with SeaORM behind a repository boundary. See [PERSIS
 
 Container lifecycles are managed externally by the deployment platform. Before starting/updating services, run **`cargo run --locked -p twz-migrate -- up`** as a separate deployment step and require success. The conductor validates the schema but performs no DDL. See [DEPLOYMENT.md](DEPLOYMENT.md) for existing-database adoption, independent workload configuration and separate database identities.
 
+See [RESOURCE_SIZING.md](RESOURCE_SIZING.md) for local Docker CPU/memory measurements, concurrency/load-test limits and preliminary Azure resource-budget inputs.
+
 Phase 3 is complete: connected Mayor income, durable Wall Research/Factory purchases, town territories, replay protection, original-price demolition refunds and the React construction UI. See [PHASE3B.md](PHASE3B.md) for the server, [PHASE3C.md](PHASE3C.md) for controls, and [PHASE3D.md](PHASE3D.md) for real-service/browser and failure-window acceptance. [ROADMAP.md](ROADMAP.md) tracks the agreed milestones; Phase 4's production/inventory/deployment loop is next.
 
 Returning after an expired grace period now displays a named, acknowledge-once explanation before normal new-game setup. See [EXPIRY_ENTRY.md](EXPIRY_ENTRY.md) for the expired-game entry flow and future 1-Mayor/4-Commando rejoin contract.
