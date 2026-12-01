@@ -46,12 +46,14 @@ PY
 cargo test --workspace --locked -- \
   --ignored --test-threads=1 \
   --skip phase3_acceptance \
+  --skip phase4_acceptance \
   --skip authenticated_entry_live_cells_geometry_resume_and_terminal_end \
   --skip authenticated_construction_live_durable_purchase_replay_demolition_and_resume
 
 # These fixtures own and restart their conductor/cell children. Run them before
 # the long-lived fixture so no competing NATS responders can service a request.
 cargo test --workspace --locked phase3_acceptance -- --ignored --test-threads=1 --nocapture
+cargo test --workspace --locked phase4_acceptance -- --ignored --test-threads=1 --nocapture
 
 wait_for_http() {
   local url="$1"

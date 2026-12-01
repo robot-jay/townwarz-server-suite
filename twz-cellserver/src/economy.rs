@@ -193,18 +193,21 @@ impl World {
             self.towns.retain(|town| town.id != projection.town.id);
             self.towns.push(projection.town.clone());
             let mut ids = HashSet::new();
+            let now = now_millis();
             for record in &projection.buildings {
                 if let Some(existing) = self.buildings.buildings.get(&record.building.id) {
                     if existing.building_type == record.building.building_type
                         && existing.origin_tile == record.building.origin_tile
                         && existing.ownership == record.building.ownership
                     {
+                        self.buildings.start_factory(record.building.id, now);
                         ids.insert(record.building.id);
                         continue;
                     }
                 }
                 match self.insert_building(record.building.clone()) {
                     Ok(()) => {
+                        self.buildings.start_factory(record.building.id, now);
                         ids.insert(record.building.id);
                     }
                     Err(error) => {
@@ -341,7 +344,7 @@ impl World {
         Ok(())
     }
 }
-fn circle_intersects(rect: WorldRect, x: f32, y: f32, radius: f32) -> bool {
+pub(super) fn circle_intersects(rect: WorldRect, x: f32, y: f32, radius: f32) -> bool {
     let dx = x - x.clamp(rect.x, rect.x + rect.width);
     let dy = y - y.clamp(rect.y, rect.y + rect.height);
     dx * dx + dy * dy < radius * radius

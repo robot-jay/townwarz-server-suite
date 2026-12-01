@@ -31,7 +31,7 @@ Container lifecycles are managed externally by the deployment platform. Before s
 
 See [RESOURCE_SIZING.md](RESOURCE_SIZING.md) for local Docker CPU/memory measurements, concurrency/load-test limits and preliminary Azure resource-budget inputs.
 
-Phase 3 is complete: connected Mayor income, durable Wall Research/Factory purchases, town territories, replay protection, original-price demolition refunds and the React construction UI. See [PHASE3B.md](PHASE3B.md) for the server, [PHASE3C.md](PHASE3C.md) for controls, and [PHASE3D.md](PHASE3D.md) for real-service/browser and failure-window acceptance. [ROADMAP.md](ROADMAP.md) tracks the agreed milestones; Phase 4's production/inventory/deployment loop is next.
+Phase 4 adds the playable Wall loop: earn Mayor income, build Wall Research and a Wall Factory, collect a finished Wall, and deploy it from the six-slot inventory. See the [Phase 4 rules and recovery scope](ROADMAP.md#phase-4--complete-the-first-productioninventorydeployment-loop) and [browser controls](twz-webclient/README.md#wall-production-and-deployment-phase-4). The Phase 3 foundation includes [durable purchases and demolition](PHASE3B.md), the [construction UI](PHASE3C.md), and [acceptance coverage](PHASE3D.md).
 
 Returning after an expired grace period now displays a named, acknowledge-once explanation before normal new-game setup. See [EXPIRY_ENTRY.md](EXPIRY_ENTRY.md) for the expired-game entry flow and future 1-Mayor/4-Commando rejoin contract.
 

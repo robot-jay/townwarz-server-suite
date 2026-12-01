@@ -1,4 +1,4 @@
-import { BUILDING_TYPES, type BuildingType, type BuildingView, type PixelRect } from './domain';
+import { BUILDING_TYPES, isProductionState, type BuildingType, type BuildingView, type Geometry, type PixelRect } from './domain';
 import type { Snapshot } from './protocol';
 
 export const TILE_SIZE = 48;
@@ -6,12 +6,16 @@ export const CONSTRUCTION_TYPES = ['wall_research', 'wall_factory'] as const;
 export type ConstructibleType = typeof CONSTRUCTION_TYPES[number];
 export interface TilePoint { x: number; y: number }
 export interface Territory { min_tile: TilePoint; size_tiles: TilePoint }
-export type Geometry = BuildingView['geometry'];
 export interface BuildingDefinition {
   building_type: BuildingType; name: string; cost: number; prerequisite: BuildingType | null;
   status: 'specified' | 'unavailable'; geometry: Geometry;
+  production?: { duration_ms: number | null; pickup_offset_px: TilePoint } | null;
 }
-export interface BuildingCatalog { version: number; buildings: BuildingDefinition[] }
+export interface BuildingCatalog {
+  version: number; buildings: BuildingDefinition[];
+  item_buildings?: { item_building_type: string; geometry: Geometry | null }[];
+  wall_rules?: { pickup_radius_px: number; placement_radius_px: number };
+}
 export interface OwnedBuilding {
   building: Pick<BuildingView, 'id' | 'building_type' | 'origin_tile' | 'ownership' | 'health' | 'production'>;
   price_paid: number;
@@ -41,7 +45,7 @@ export function isTerritory(v: unknown): v is Territory {
   return record(v) && isTilePoint(v.min_tile) && isTilePoint(v.size_tiles)
     && v.size_tiles.x > 0 && v.size_tiles.x <= 64 && v.size_tiles.y > 0 && v.size_tiles.y <= 64;
 }
-function isGeometry(v: unknown): v is Geometry {
+export function isGeometry(v: unknown): v is Geometry {
   const rect = (r: unknown): r is PixelRect => record(r) && natural(r.x) && natural(r.y)
     && natural(r.width) && r.width > 0 && r.width <= 4096 && natural(r.height) && r.height > 0 && r.height <= 4096;
   if (!record(v) || !isTilePoint(v.footprint_tiles) || v.footprint_tiles.x < 1 || v.footprint_tiles.y < 1
@@ -55,8 +59,14 @@ export function isBuildingCatalog(v: unknown): v is BuildingCatalog {
   const buildings = v.buildings;
   return buildings.every(b => record(b) && buildingType(b.building_type) && id(b.name) && natural(b.cost)
     && (b.prerequisite === null || buildingType(b.prerequisite)) && ['specified', 'unavailable'].includes(b.status as string)
-    && isGeometry(b.geometry)) && new Set(buildings.map(b => b.building_type)).size === buildings.length
-    && CONSTRUCTION_TYPES.every(type => buildings.some(b => b.building_type === type));
+    && isGeometry(b.geometry) && (b.production === undefined || b.production === null || (record(b.production)
+      && (b.production.duration_ms === null || (natural(b.production.duration_ms) && b.production.duration_ms > 0))
+      && isTilePoint(b.production.pickup_offset_px)))) && new Set(buildings.map(b => b.building_type)).size === buildings.length
+    && CONSTRUCTION_TYPES.every(type => buildings.some(b => b.building_type === type))
+    && (v.item_buildings === undefined || (Array.isArray(v.item_buildings) && v.item_buildings.every(d =>
+      record(d) && id(d.item_building_type) && (d.geometry === null || isGeometry(d.geometry)))))
+    && (v.wall_rules === undefined || (record(v.wall_rules) && natural(v.wall_rules.pickup_radius_px) && v.wall_rules.pickup_radius_px > 0
+      && natural(v.wall_rules.placement_radius_px) && v.wall_rules.placement_radius_px > 0));
 }
 export function isEconomyState(v: unknown): v is EconomyState {
   if (!record(v) || v.type !== 'economy_state' || !natural(v.cash) || !natural(v.revision) || !isTerritory(v.territory)
@@ -65,7 +75,7 @@ export function isEconomyState(v: unknown): v is EconomyState {
   return v.owned_buildings.every(r => record(r) && natural(r.price_paid) && record(r.building)
     && id(r.building.id) && buildingType(r.building.building_type) && isTilePoint(r.building.origin_tile)
     && record(r.building.health) && natural(r.building.health.current) && natural(r.building.health.maximum)
-    && r.building.health.current <= r.building.health.maximum && 'production' in r.building
+    && r.building.health.current <= r.building.health.maximum && isProductionState(r.building.production)
     && record(r.building.ownership) && id(r.building.ownership.game_id)
     && id(r.building.ownership.town_id) && id(r.building.ownership.owner_player_id))
     && new Set(v.owned_buildings.map(r => r.building.id)).size === v.owned_buildings.length;
@@ -129,10 +139,13 @@ function overlaps(a: TilePoint, size: TilePoint, b: TilePoint, otherSize: TilePo
   return a.x < b.x + otherSize.x && a.x + size.x > b.x && a.y < b.y + otherSize.y && a.y + size.y > b.y;
 }
 export function previewPlacement(definition: BuildingDefinition, origin: TilePoint, snapshot: Snapshot, economy: EconomyState, catalog: BuildingCatalog): Preview {
-  const invalid = (message: string): Preview => ({ state: 'invalid', message });
   const lock = catalogLock(definition, economy, snapshot, catalog);
-  if (lock) return invalid(lock);
-  const size = definition.geometry.footprint_tiles;
+  if (lock) return { state: 'invalid', message: lock };
+  return previewFootprint(definition.geometry, origin, snapshot, economy, catalog);
+}
+export function previewFootprint(geometry: Geometry, origin: TilePoint, snapshot: Snapshot, economy: EconomyState, catalog: BuildingCatalog): Preview {
+  const invalid = (message: string): Preview => ({ state: 'invalid', message });
+  const size = geometry.footprint_tiles;
   if (!footprintInside(economy.territory, origin, size)) return invalid('The entire footprint must stay inside your town territory.');
   const buildings = [...(snapshot.buildings ?? [])];
   for (const record of economy.owned_buildings) {
@@ -142,7 +155,10 @@ export function previewPlacement(definition: BuildingDefinition, origin: TilePoi
   for (const building of buildings) {
     if (overlaps(origin, size, building.origin_tile, building.geometry.footprint_tiles)) return invalid('Reserved building footprints cannot overlap, including forecourts.');
   }
-  const collider = definition.geometry.collision_px;
+  if (snapshot.deployments?.some(wall => overlaps(origin, size, wall.origin_tile, wall.geometry.footprint_tiles))) {
+    return invalid('The footprint overlaps a deployed Wall.');
+  }
+  const collider = geometry.collision_px;
   const left = origin.x * TILE_SIZE + collider.x, top = origin.y * TILE_SIZE + collider.y;
   for (const [, x, y, , hp] of snapshot.players) {
     const dx = x - Math.max(left, Math.min(x, left + collider.width));

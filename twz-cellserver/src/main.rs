@@ -61,6 +61,7 @@ use uuid::Uuid;
 
 mod buildings;
 mod economy;
+mod walls;
 use buildings::BuildingStore;
 
 #[derive(Parser, Debug)]
@@ -349,6 +350,11 @@ struct InputMsg {
 
 #[derive(Debug)]
 enum ControlMsg {
+    Wall {
+        id: ClientId,
+        command: twz_shared::WallCommand,
+        sender: mpsc::UnboundedSender<Message>,
+    },
     PrepareConstruction {
         preparation: twz_shared::ConstructionPreparation,
         reply: tokio::sync::oneshot::Sender<Option<twz_shared::ConstructionError>>,
@@ -1245,6 +1251,12 @@ async fn handle_text(
                 let _ = ping_sink.send(Message::Text(pong_txt));
             }
         }
+    } else if let Ok(command) = serde_json::from_str::<twz_shared::WallCommand>(&txt) {
+        let _ = ctrl_tx.send(ControlMsg::Wall {
+            id,
+            command,
+            sender: ping_sink.clone(),
+        });
     }
     Ok(())
 }
@@ -1470,9 +1482,27 @@ async fn game_loop(
 
             {
                 let mut w = state.world.write().await;
+                w.buildings.advance_factories(now_millis());
 
                 while let Ok(ctrl) = ctrl_rx.try_recv() {
                     match ctrl {
+                        ControlMsg::Wall {
+                            id,
+                            command,
+                            sender,
+                        } => {
+                            let clients = state.clients.read().await;
+                            if clients
+                                .get(&id)
+                                .is_some_and(|current| current.same_channel(&sender))
+                            {
+                                let request_id = command.request_id();
+                                let error = w.handle_wall(id, command, now_millis()).err();
+                                let _ = sender.send(Message::Text(serde_json::json!({
+                                    "type": "wall_result", "result": twz_shared::WallResult { request_id, error }
+                                }).to_string()));
+                            }
+                        }
                         ControlMsg::PrepareConstruction { preparation, reply } => {
                             let error = w.prepare_construction(preparation, &state.server_id).err();
                             let _ = reply.send(error);
@@ -1961,23 +1991,25 @@ async fn game_loop(
                 let ox = ptx - VIEW_W / 2;
                 let oy = pty - VIEW_H / 2;
 
-                let (tiles_json, buildings_json) = {
+                let (tiles_json, buildings_json, deployments_json) = {
                     let mut w = state.world.write().await;
                     let window = collect_tile_window(&mut w, ox, oy, VIEW_W, VIEW_H);
-                    let buildings = w.visible_buildings(WorldRect {
+                    let bounds = WorldRect {
                         x: ox as f32 * TILE_PX,
                         y: oy as f32 * TILE_PX,
                         width: VIEW_W as f32 * TILE_PX,
                         height: VIEW_H as f32 * TILE_PX,
-                    });
+                    };
+                    let buildings = w.visible_buildings(bounds);
                     (
                         serde_json::to_string(&window).unwrap(),
                         serde_json::to_string(&buildings).unwrap(),
+                        serde_json::to_string(&w.buildings.deployment_views(bounds)).unwrap(),
                     )
                 };
 
                 let txt = format!(
-                    r#"{{"v":1,"type":"state","t":{},"me":"{}","players":{},"bullets":{},"tiles":{},"towns":{},"catalog_version":{},"self_state":{},"player_affiliations":{},"events":{},"buildings":{},"resume_state":{},"construction":{}}}"#,
+                    r#"{{"v":1,"type":"state","t":{},"me":"{}","players":{},"bullets":{},"tiles":{},"towns":{},"catalog_version":{},"self_state":{},"player_affiliations":{},"events":{},"buildings":{},"deployments":{},"resume_state":{},"construction":{}}}"#,
                     tms,
                     id,
                     players_json,
@@ -1989,6 +2021,7 @@ async fn game_loop(
                     affiliations_json,
                     events_json,
                     buildings_json,
+                    deployments_json,
                     serde_json::to_string(&resume_states[&id]).unwrap(),
                     serde_json::to_string(&state.world.read().await.construction_status(id))
                         .unwrap()

@@ -4,6 +4,7 @@ import { emptyInput, isSnapshot, type Snapshot } from './protocol';
 import { isExistingGameSummary, isExpiredGameNotice, type ExistingGameSummary, type ExpiredGameNotice } from './domain';
 import { isEconomyState, isConstructionReply, type EconomyState, type ConstructionIntent } from './construction';
 import { ConstructionCommands, type ConstructionCommandsState } from './constructionCommands';
+import { isWallReply, wallErrorMessage, type WallIntent } from './walls';
 
 type Status = 'idle' | 'checking' | 'starting' | 'playing' | 'ended' | 'existing' | 'abandoning' | 'expired' | 'acknowledging';
 type EntryMode = 'check' | 'start' | 'resume' | 'quit' | 'abandon' | 'ack-expiry';
@@ -40,13 +41,21 @@ export function useGameConnection(getIdentityToken: () => Promise<string>) {
   const [economy, setEconomy] = useState<EconomyState | null>(null);
   const latestEconomy = useRef<EconomyState | null>(null);
   const [constructionCommands, setConstructionCommands] = useState<ConstructionCommandsState>({ pending: null, notice: null });
+  const [wallPending, setWallPending] = useState(false);
+  const [wallNotice, setWallNotice] = useState<{ action: WallIntent['type']; error: boolean; text: string } | null>(null);
+  const pendingWall = useRef<{ id: string; action: WallIntent['type']; timer: ReturnType<typeof setTimeout> } | null>(null);
+  const clearWall = useCallback(() => {
+    if (pendingWall.current) clearTimeout(pendingWall.current.timer);
+    pendingWall.current = null;
+  }, []);
   const commands = useRef<ConstructionCommands | null>(null);
   if (!commands.current) commands.current = new ConstructionCommands(setConstructionCommands);
   const clear = useCallback(() => {
     snapshot.current = null; input.current = emptyInput();
+    clearWall(); setWallPending(false); setWallNotice(null);
     commands.current?.disconnect(); latestEconomy.current = null; setEconomy(null); setCash(null); setCatalogVersion(undefined);
     setPing(null); setPlayerId(''); setSelf({ x: 0, y: 0, hp: 100, ready: false });
-  }, []);
+  }, [clearWall]);
   const reset = useCallback(() => {
     generation.current++; cancel.current?.(); cancel.current = null; busy.current = false;
     commands.current?.endSession();
@@ -134,6 +143,14 @@ export function useGameConnection(getIdentityToken: () => Promise<string>) {
                 }
               } else if (entered && isConstructionReply(message)) {
                 commands.current?.receive(message);
+              } else if (entered && isWallReply(message)) {
+                const pending = pendingWall.current;
+                if (pending && pending.id === message.result.request_id) {
+                  clearWall(); setWallPending(false);
+                  const error = message.result.error;
+                  setWallNotice({ action: pending.action, error: error !== null,
+                    text: error ? wallErrorMessage(error) : pending.action === 'collect_wall' ? 'Wall collected.' : 'Wall deployed.' });
+                }
               } else if (message.type === 'existing_game' && 'game' in message && isExistingGameSummary(message.game)) {
                 rememberExpired(null); rememberExisting(message.game); finish('', 'existing', true, true);
               } else if (message.type === 'grace_expired' && 'notice' in message && isExpiredGameNotice(message.notice)) {
@@ -167,7 +184,7 @@ export function useGameConnection(getIdentityToken: () => Promise<string>) {
       setError(error instanceof Error ? error.message : 'Unable to verify your sign-in. Please sign in again.');
       return false;
     }
-  }, [clear, getIdentityToken, rememberExisting, rememberExpired]);
+  }, [clear, clearWall, getIdentityToken, rememberExisting, rememberExpired]);
 
   const connectRef = useRef(connect);
   connectRef.current = connect;
@@ -178,8 +195,9 @@ export function useGameConnection(getIdentityToken: () => Promise<string>) {
       clearTimeout(timer); generation.current++; cancel.current?.(); busy.current = false;
       snapshot.current = null; input.current = emptyInput(); quitReply.current?.(false); quitReply.current = null;
       commands.current?.dispose();
+      clearWall();
     };
-  }, []);
+  }, [clearWall]);
 
   const quit = useCallback(async (): Promise<boolean> => {
     if (quitBusy.current) return false;
@@ -224,9 +242,22 @@ export function useGameConnection(getIdentityToken: () => Promise<string>) {
     if (status !== 'playing' || quitBusy.current) return false;
     return commands.current?.retry() ?? false;
   }, [status]);
+  const submitWall = useCallback((intent: WallIntent) => {
+    const ws = socket.current;
+    if (status !== 'playing' || quitBusy.current || pendingWall.current || ws?.readyState !== WebSocket.OPEN) return false;
+    const id = crypto.randomUUID();
+    setWallNotice(null); setWallPending(true);
+    pendingWall.current = { id, action: intent.type, timer: setTimeout(() => {
+      clearWall(); setWallPending(false);
+      setWallNotice({ action: intent.type, error: true, text: 'No Wall action confirmation. Check the factory and inventory before trying again.' });
+    }, 5000) };
+    ws.send(JSON.stringify({ v: 1, request_id: id, ...intent }));
+    return true;
+  }, [status, clearWall]);
 
   return { snapshot, input, status, error, canResume, existingGame, expiredGame, quitting, ping, playerId, self,
     cash, economy, catalogVersion, constructionCommands, submitConstruction, retryConstruction,
+    wallPending, wallNotice, submitWall, dismissWallNotice: () => setWallNotice(null),
     dismissConstructionNotice: () => commands.current?.dismissNotice(), reset, quit, abandonGame, acknowledgeExpiry,
     checkGame: () => connect('check'), startGame: (name: string) => connect('start', name), resumeGame: () => connect('resume') };
 }

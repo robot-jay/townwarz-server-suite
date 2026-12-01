@@ -5,6 +5,8 @@ pub mod domain;
 pub use domain::*;
 mod economy;
 pub use economy::*;
+mod walls;
+pub use walls::*;
 
 pub type ClientId = Uuid;
 

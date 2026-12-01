@@ -1,4 +1,4 @@
-export const DOMAIN_VERSION = 2;
+export const DOMAIN_VERSION = 3;
 export const INVENTORY_SLOTS = 6;
 
 // Stable wire identifiers from twz-shared/domain/catalog.rs. Prices and recipes
@@ -50,10 +50,14 @@ export const BUILDING_TYPES = [
 ] as const;
 export type BuildingType = typeof BUILDING_TYPES[number];
 export interface PixelRect { x: number; y: number; width: number; height: number }
+export interface Geometry {
+  footprint_tiles: { x: number; y: number }; collision_px: PixelRect; visual_bounds_px: PixelRect | null;
+}
+export type ProductionState = { state: 'producing'; ready_at_ms: number } | { state: 'output_ready'; item: ItemInstance };
 export interface BuildingView {
   id: string; building_type: BuildingType; ownership: EntityOwnership | null;
-  origin_tile: { x: number; y: number }; health: { current: number; maximum: number }; production: unknown;
-  geometry: { footprint_tiles: { x: number; y: number }; collision_px: PixelRect; visual_bounds_px: PixelRect | null };
+  origin_tile: { x: number; y: number }; health: { current: number; maximum: number }; production: ProductionState | null;
+  geometry: Geometry;
   town_name: string | null;
 }
 
@@ -93,6 +97,10 @@ const object = (value: unknown): value is Record<string, unknown> => Boolean(val
 const optionalId = (value: unknown) => value === null || typeof value === 'string';
 const role = (value: unknown) => value === null || value === 'mayor' || value === 'commando';
 const natural = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+const isOwnership = (value: unknown): value is EntityOwnership => object(value) && typeof value.game_id === 'string'
+  && optionalId(value.town_id) && optionalId(value.owner_player_id);
+const isItem = (value: unknown): value is ItemInstance => object(value) && typeof value.id === 'string'
+  && ITEM_TYPES.includes(value.item_type as ItemType) && optionalId(value.source_building_id) && isOwnership(value.ownership);
 
 export function isExistingGameSummary(value: unknown): value is ExistingGameSummary {
   return object(value) && typeof value.player_id === 'string' && value.player_id.length > 0
@@ -126,11 +134,7 @@ export function isPlayerGameState(value: unknown): value is PlayerGameState {
     && natural(wallet.cash)
     && natural(cooldowns.primary_fire_ready_at_ms) && natural(cooldowns.item_use_ready_at_ms)
     && Array.isArray(inventory.slots) && inventory.slots.length === INVENTORY_SLOTS
-    && inventory.slots.every(item => item === null || (object(item)
-      && typeof item.id === 'string' && ITEM_TYPES.includes(item.item_type as ItemType)
-      && optionalId(item.source_building_id) && object(item.ownership)
-      && typeof item.ownership.game_id === 'string' && optionalId(item.ownership.town_id)
-      && optionalId(item.ownership.owner_player_id)));
+    && inventory.slots.every(item => item === null || isItem(item));
 }
 
 export function isPlayerAffiliation(value: unknown): value is PlayerAffiliation {
@@ -152,6 +156,11 @@ export function isBuildingView(value: unknown): value is BuildingView {
     && natural(footprint.y) && (footprint.y as number) > 0 && (footprint.y as number) <= 64
     && rect(geometry.collision_px) && (geometry.visual_bounds_px === null || rect(geometry.visual_bounds_px))
     && optionalId(value.town_name)
-    && (value.ownership === null || (object(value.ownership) && typeof value.ownership.game_id === 'string'
-      && optionalId(value.ownership.town_id) && optionalId(value.ownership.owner_player_id)));
+    && (value.ownership === null || isOwnership(value.ownership))
+    && isProductionState(value.production);
+}
+
+export function isProductionState(value: unknown): value is ProductionState | null {
+  return value === null || (object(value) && (value.state === 'producing' ? natural(value.ready_at_ms)
+    : value.state === 'output_ready' && isItem(value.item)));
 }

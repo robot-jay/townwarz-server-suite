@@ -1,11 +1,16 @@
 import { expect, test, type Page, type WebSocketRoute } from '@playwright/test';
 import type { BuildingCatalog, ConstructionCommand, ConstructionResult, OwnedBuilding } from '../src/game/construction';
+import type { ItemInstance } from '../src/game/domain';
+import type { WallIntent, WallView } from '../src/game/walls';
 
 const id = '11111111-1111-4111-8111-111111111111';
-const catalog: BuildingCatalog = { version: 2, buildings: [
+const wallGeometry = { footprint_tiles: { x: 1, y: 1 }, collision_px: { x: 0, y: 0, width: 48, height: 48 }, visual_bounds_px: null };
+const catalog: BuildingCatalog = { version: 3, wall_rules: { pickup_radius_px: 48, placement_radius_px: 96 },
+  item_buildings: [{ item_building_type: 'wall', geometry: wallGeometry }], buildings: [
   { building_type: 'town_hall', name: 'Town Hall', cost: 0, prerequisite: null, status: 'specified', geometry: { footprint_tiles: { x: 3, y: 3 }, collision_px: { x: 0, y: 0, width: 144, height: 96 }, visual_bounds_px: null } },
   { building_type: 'wall_research', name: 'Wall Research', cost: 5000, prerequisite: null, status: 'specified', geometry: { footprint_tiles: { x: 3, y: 3 }, collision_px: { x: 0, y: 0, width: 144, height: 144 }, visual_bounds_px: null } },
-  { building_type: 'wall_factory', name: 'Wall Factory', cost: 50000, prerequisite: 'wall_research', status: 'specified', geometry: { footprint_tiles: { x: 3, y: 3 }, collision_px: { x: 0, y: 0, width: 144, height: 96 }, visual_bounds_px: null } },
+  { building_type: 'wall_factory', name: 'Wall Factory', cost: 50000, prerequisite: 'wall_research', status: 'specified', geometry: { footprint_tiles: { x: 3, y: 3 }, collision_px: { x: 0, y: 0, width: 144, height: 96 }, visual_bounds_px: null },
+    production: { duration_ms: 30000, pickup_offset_px: { x: 48, y: 96 } } },
 ] };
 const ownership = { game_id: id, town_id: 'town', owner_player_id: id };
 const town = { id: 'town', name: 'Copper Creek', mayor_player_id: id, hall: { id: 'hall-site', cell: [0, 0], origin: { x: 16, y: 16 } } };
@@ -15,6 +20,8 @@ async function setup(page: Page, options: { cash?: number; failCatalog?: boolean
     cash: options.cash ?? 55000, revision: 1, records: [] as OwnedBuilding[], inputs: [] as Record<string, unknown>[],
     commands: [] as ConstructionCommand[], outcomes: new Map<string, ConstructionResult>(), x: 816, y: 912, hp: 100,
     unknownNext: false, rejectNext: null as string | null, failCatalog: options.failCatalog ?? false, errors: [] as string[],
+    inventory: Array<ItemInstance | null>(6).fill(null), deployments: [] as WallView[],
+    wallCommands: [] as (WallIntent & { request_id: string })[],
   };
   let active: WebSocketRoute | undefined;
   const send = (value: unknown) => active?.send(JSON.stringify(value));
@@ -23,9 +30,10 @@ async function setup(page: Page, options: { cash?: number; failCatalog?: boolean
     const territory = { min_tile: { x: 0, y: 0 }, size_tiles: { x: 32, y: 32 } };
     const hall = { id: 'hall-entity', building_type: 'town_hall', origin_tile: { x: 16, y: 16 }, ownership,
       health: { current: 200, maximum: 200 }, production: null, geometry: catalog.buildings[0].geometry, town_name: town.name };
-    send({ type: 'state', t: Date.now(), me: id, players: [[id, state.x, state.y, 0, state.hp]], bullets: [], towns: [town], catalog_version: 2,
+    send({ type: 'state', t: Date.now(), me: id, players: [[id, state.x, state.y, 0, state.hp]], bullets: [], towns: [town], catalog_version: catalog.version,
       tiles: { ox: Math.floor(state.x / 48) - 13, oy: Math.floor(state.y / 48) - 9, w: 26, h: 18, data: Array(468).fill(0) },
-      self_state: { identity: { game_id: id, town_id: 'town', role: 'mayor' }, wallet: { cash: state.cash }, inventory: { slots: Array(6).fill(null) }, cooldowns: { primary_fire_ready_at_ms: 0, item_use_ready_at_ms: 0 } },
+      self_state: { identity: { game_id: id, town_id: 'town', role: 'mayor' }, wallet: { cash: state.cash }, inventory: { slots: state.inventory }, cooldowns: { primary_fire_ready_at_ms: 0, item_use_ready_at_ms: 0 } },
+      deployments: state.deployments,
       buildings: [hall, ...state.records.map(r => ({ ...r.building, geometry: catalog.buildings.find(b => b.building_type === r.building.building_type)!.geometry, town_name: null }))],
       construction: { territory, can_construct: reason === null, reason },
     });
@@ -51,6 +59,25 @@ async function setup(page: Page, options: { cash?: number; failCatalog?: boolean
       else if (message.type === 'input') state.inputs.push(message);
       else if (message.type === 'ping') ws.send(JSON.stringify({ type: 'pong' }));
       else if (message.type === 'quit_game') ws.send(JSON.stringify({ type: 'game_quit_ack' }));
+      else if (message.type === 'collect_wall' || message.type === 'deploy_wall') {
+        state.wallCommands.push(message);
+        let error = null;
+        if (message.type === 'collect_wall') {
+          const factory = state.records.find(r => r.building.id === message.factory_id)?.building;
+          const slot = state.inventory.indexOf(null);
+          if (factory?.production?.state !== 'output_ready' || factory.production.item.id !== message.item_id) error = 'output_unavailable';
+          else if (slot < 0) error = 'inventory_full';
+          else {
+            state.inventory[slot] = factory.production.item;
+            factory.production = { state: 'producing', ready_at_ms: Date.now() + 30000 };
+          }
+        } else if (state.inventory[message.slot]?.id !== message.item_id) error = 'invalid_slot';
+        else {
+          state.inventory[message.slot] = null;
+          state.deployments.push({ id: message.item_id, item_building_type: 'wall', origin_tile: message.origin_tile, geometry: wallGeometry });
+        }
+        frames(); send({ type: 'wall_result', result: { request_id: message.request_id, error } });
+      }
       else if (message.type === 'place_building' || message.type === 'demolish_building') {
         state.commands.push(message);
         let result = state.outcomes.get(message.request_id);
@@ -98,6 +125,47 @@ async function anchor(page: Page, x: number, y: number, playerX = 816, playerY =
   const py = box.y + box.height / 2 + (y * 48 + 2 - playerY) * scale;
   await page.mouse.move(px, py); await page.mouse.click(px, py);
 }
+
+test('readiness, full inventory, collection and deployment use authoritative Wall snapshots', async ({ page }) => {
+  const { state, frames } = await setup(page);
+  const output: ItemInstance = { id: 'output', item_type: 'wall', ownership, source_building_id: 'factory' };
+  const factory: OwnedBuilding['building'] = { id: 'factory', building_type: 'wall_factory', ownership,
+    origin_tile: { x: 13, y: 16 }, health: { current: 255, maximum: 255 }, production: { state: 'producing', ready_at_ms: Date.now() + 15000 } };
+  state.records.push({ building: factory, price_paid: 50000 });
+  frames();
+  await expect(page.getByRole('progressbar', { name: /Producing Wall/ })).toBeVisible();
+  factory.production = { state: 'output_ready', item: output };
+  frames();
+  const collect = page.getByRole('button', { name: 'Collect Wall' });
+  await expect(collect).toBeDisabled();
+  state.x = 672; state.y = 890;
+  state.inventory = Array.from({ length: 6 }, (_, index) => ({ ...output, id: `wall-${index}` }));
+  frames();
+  await collect.click();
+  await expect(page.getByRole('alert')).toContainText('The Wall is still at the factory.');
+  await expect(collect).toBeVisible();
+
+  await page.getByRole('button', { name: 'Slot 1: Wall' }).click();
+  await anchor(page, 10, 18, state.x, state.y);
+  await expect(page.getByText('Move closer to the Wall placement tile.')).toBeVisible();
+  const deploy = page.getByRole('button', { name: 'Confirm Wall deployment' });
+  await expect(deploy).toBeDisabled();
+  await page.getByRole('button', { name: 'Move anchor' }).click();
+  await anchor(page, 12, 18, state.x, state.y);
+  await deploy.click();
+  await expect(page.getByText('Wall deployed.', { exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Slot 1: Empty' })).toBeVisible();
+  await collect.click();
+  await expect(page.getByText('Wall collected.', { exact: true })).toBeVisible();
+  await expect(page.getByRole('progressbar', { name: /Producing Wall/ })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Slot 1: Wall' })).toBeEnabled();
+  expect(state.wallCommands.map(({ request_id: _requestId, ...intent }) => intent)).toEqual([
+    { v: 1, type: 'collect_wall', factory_id: 'factory', item_id: 'output' },
+    { v: 1, type: 'deploy_wall', slot: 0, item_id: 'wall-0', origin_tile: { x: 12, y: 18 } },
+    { v: 1, type: 'collect_wall', factory_id: 'factory', item_id: 'output' },
+  ]);
+  expect(state.errors).toEqual([]);
+});
 
 test('catalog failure retries, income updates HUD, and research locks explain eligibility', async ({ page }) => {
   const { state, frames } = await setup(page, { cash: 1000, failCatalog: true });

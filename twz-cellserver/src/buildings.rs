@@ -1,15 +1,15 @@
 use std::collections::{HashMap, HashSet};
 use twz_shared::{
-    hall_entity_id, BuildingInstance, BuildingType, BuildingView, EntityId, EntityOwnership,
-    GameId, Health, IVec2, ItemBuildingInstance, ItemInstance, Town, WorldRect, CELL_TILES,
-    TILE_PX, TOWN_GRID, TOWN_OFFSET,
+    hall_entity_id, BuildingInstance, BuildingType, BuildingView, DeploymentView, EntityId,
+    EntityOwnership, GameId, GeometryDefinition, Health, IVec2, ItemBuildingInstance, ItemInstance,
+    ProductionState, Town, WallError, WorldRect, CELL_TILES, TILE_PX, TOWN_GRID, TOWN_OFFSET,
 };
 
 #[derive(Default, Clone)]
 pub(crate) struct BuildingStore {
     pub buildings: HashMap<EntityId, BuildingInstance>,
-    pub items: HashMap<EntityId, ItemInstance>,
-    pub deployments: HashMap<EntityId, ItemBuildingInstance>,
+    deployments: HashMap<EntityId, (IVec2, ItemBuildingInstance)>,
+    producing: HashSet<EntityId>,
     occupancy: HashMap<(i32, i32), EntityId>,
     chunks: HashSet<(i32, i32)>,
     names: HashMap<EntityId, String>,
@@ -61,32 +61,107 @@ impl BuildingStore {
             return Err("building id already exists");
         }
         let geometry = building.building_type.definition().geometry;
+        self.reserve(building.id, building.origin_tile, geometry, ground)
+            .map_err(|error| match error {
+                WallError::InvalidTerrain => "building footprint requires ground",
+                _ => "building footprint is occupied",
+            })?;
+        self.buildings.insert(building.id, building);
+        Ok(())
+    }
+
+    fn reserve(
+        &mut self,
+        id: EntityId,
+        origin: IVec2,
+        geometry: GeometryDefinition,
+        ground: impl Fn(i32, i32) -> bool,
+    ) -> Result<(), WallError> {
         let mut tiles = Vec::new();
         for y in 0..geometry.footprint_tiles.y {
             for x in 0..geometry.footprint_tiles.x {
-                let tile = (building.origin_tile.x + x, building.origin_tile.y + y);
+                let tile = (origin.x + x, origin.y + y);
                 if !ground(tile.0, tile.1) {
-                    return Err("building footprint requires ground");
+                    return Err(WallError::InvalidTerrain);
                 }
                 if self.occupancy.contains_key(&tile) {
-                    return Err("building footprint is occupied");
+                    return Err(WallError::Occupied);
                 }
                 tiles.push(tile);
             }
         }
         for tile in tiles {
-            self.occupancy.insert(tile, building.id);
+            self.occupancy.insert(tile, id);
         }
-        self.buildings.insert(building.id, building);
         Ok(())
+    }
+
+    pub fn insert_wall(
+        &mut self,
+        wall: ItemBuildingInstance,
+        origin: IVec2,
+        ground: impl Fn(i32, i32) -> bool,
+    ) -> Result<(), WallError> {
+        if self.deployments.contains_key(&wall.id) || self.buildings.contains_key(&wall.id) {
+            return Err(WallError::InvalidSlot);
+        }
+        self.reserve(
+            wall.id,
+            origin,
+            wall.item_building_type.definition().geometry.unwrap(),
+            ground,
+        )?;
+        self.deployments.insert(wall.id, (origin, wall));
+        Ok(())
+    }
+
+    pub fn start_factory(&mut self, id: EntityId, now: u64) {
+        let building = self.buildings.get_mut(&id).unwrap();
+        if building.building_type == BuildingType::WallFactory && building.production.is_none() {
+            self.restart_factory(id, now);
+        }
+    }
+
+    pub fn restart_factory(&mut self, id: EntityId, now: u64) {
+        let building = self.buildings.get_mut(&id).unwrap();
+        let duration = building
+            .building_type
+            .definition()
+            .production
+            .unwrap()
+            .duration_ms
+            .unwrap();
+        building.production = Some(ProductionState::Producing {
+            ready_at_ms: now.saturating_add(duration),
+        });
+        self.producing.insert(id);
+    }
+
+    pub fn advance_factories(&mut self, now: u64) {
+        self.producing.retain(|id| {
+            let building = self.buildings.get_mut(id).unwrap();
+            if matches!(building.production, Some(ProductionState::Producing { ready_at_ms }) if now >= ready_at_ms) {
+                building.production = Some(ProductionState::OutputReady {
+                    item: ItemInstance {
+                        id: uuid::Uuid::new_v4(),
+                        item_type: building.building_type.definition().production.unwrap().output,
+                        ownership: building.ownership.clone().unwrap(),
+                        source_building_id: Some(*id),
+                    },
+                });
+                false
+            } else {
+                true
+            }
+        });
     }
 
     pub fn remove(&mut self, id: EntityId) {
         self.buildings.remove(&id);
+        self.deployments.remove(&id);
+        self.producing.remove(&id);
         self.names.remove(&id);
         self.occupancy.retain(|_, owner| *owner != id);
-        self.items
-            .retain(|_, item| item.source_building_id != Some(id));
     }
 
     pub fn remove_game(&mut self, game_id: GameId) {
@@ -110,10 +185,15 @@ impl BuildingStore {
                 self.remove(id);
             }
         }
-        self.items
-            .retain(|_, item| item.ownership.game_id != game_id);
-        self.deployments
-            .retain(|_, item| item.ownership.game_id != game_id);
+        let deployed: Vec<_> = self
+            .deployments
+            .values()
+            .filter(|(_, item)| item.ownership.game_id == game_id)
+            .map(|(_, item)| item.id)
+            .collect();
+        for id in deployed {
+            self.remove(id);
+        }
     }
 
     pub fn reconcile(&mut self, towns: &[Town]) {
@@ -122,8 +202,7 @@ impl BuildingStore {
             .buildings
             .values()
             .filter_map(|b| b.ownership.as_ref())
-            .chain(self.items.values().map(|i| &i.ownership))
-            .chain(self.deployments.values().map(|i| &i.ownership))
+            .chain(self.deployments.values().map(|(_, i)| &i.ownership))
             .filter(|o| !active.contains(&o.game_id))
             .map(|o| o.game_id)
             .collect();
@@ -189,13 +268,7 @@ impl BuildingStore {
             });
             let mut pushed = false;
             for id in ids {
-                let b = &self.buildings[&id];
-                pushed |= b
-                    .building_type
-                    .definition()
-                    .geometry
-                    .collider(b.origin_tile)
-                    .push_circle(x, y, radius);
+                pushed |= self.collider(id).0.push_circle(x, y, radius);
             }
             if !pushed {
                 break;
@@ -211,28 +284,58 @@ impl BuildingStore {
             height: (to.1 - from.1).abs(),
         };
         self.candidates(bounds).into_iter().any(|id| {
-            let b = &self.buildings[&id];
-            let friendly = town_id.is_some()
-                && b.ownership.as_ref().and_then(|o| o.town_id.as_deref()) == town_id;
-            !friendly
-                && b.building_type
+            let (collider, owner) = self.collider(id);
+            let friendly = town_id.is_some() && owner.and_then(|o| o.town_id.as_deref()) == town_id;
+            !friendly && collider.intersects_segment(from, to)
+        })
+    }
+
+    fn collider(&self, id: EntityId) -> (WorldRect, Option<&EntityOwnership>) {
+        if let Some(b) = self.buildings.get(&id) {
+            (
+                b.building_type
                     .definition()
                     .geometry
-                    .collider(b.origin_tile)
-                    .intersects_segment(from, to)
-        })
+                    .collider(b.origin_tile),
+                b.ownership.as_ref(),
+            )
+        } else {
+            let (origin, wall) = &self.deployments[&id];
+            (
+                wall.item_building_type
+                    .definition()
+                    .geometry
+                    .unwrap()
+                    .collider(*origin),
+                Some(&wall.ownership),
+            )
+        }
+    }
+
+    pub fn deployment_views(&self, bounds: WorldRect) -> Vec<DeploymentView<'_>> {
+        self.candidates(bounds)
+            .into_iter()
+            .filter_map(|id| {
+                let (origin, wall) = self.deployments.get(&id)?;
+                Some(DeploymentView {
+                    instance: wall,
+                    origin_tile: *origin,
+                    geometry: wall.item_building_type.definition().geometry.unwrap(),
+                })
+            })
+            .collect()
     }
 
     pub fn views(&self, bounds: WorldRect) -> Vec<BuildingView> {
         self.candidates(bounds)
             .into_iter()
-            .map(|id| {
-                let b = &self.buildings[&id];
-                BuildingView {
+            .filter_map(|id| {
+                let b = self.buildings.get(&id)?;
+                Some(BuildingView {
                     instance: b.clone(),
                     geometry: b.building_type.definition().geometry,
                     town_name: self.names.get(&id).cloned(),
-                }
+                })
             })
             .collect()
     }

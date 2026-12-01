@@ -16,5 +16,5 @@ pub type TownId = String;
 pub type GameId = uuid::Uuid;
 pub type EntityId = uuid::Uuid;
 
-pub const DOMAIN_VERSION: u16 = 2;
+pub const DOMAIN_VERSION: u16 = 3;
 pub const INVENTORY_SLOTS: usize = 6;

@@ -482,8 +482,7 @@ pub struct ItemBuildingDefinition {
     pub item_building_type: ItemBuildingType,
     pub max_health: u32,
     pub destructible: bool,
-    /// The legacy client supplied deployment sizes. Do not silently invent
-    /// canonical geometry; specify it during the placement/geometry phase.
+    /// Canonical geometry, when the deployment is implemented.
     pub geometry: Option<GeometryDefinition>,
     pub targeting: TargetingRule,
     pub max_distance_from_hall_px: Option<u32>,
@@ -495,9 +494,18 @@ pub const ITEM_BUILDING_DEFINITIONS: &[ItemBuildingDefinition] = &[
         item_building_type: ItemBuildingType::Wall,
         max_health: 100,
         destructible: true,
-        geometry: None,
+        geometry: Some(GeometryDefinition {
+            footprint_tiles: IVec2 { x: 1, y: 1 },
+            collision_px: PixelRect {
+                x: 0,
+                y: 0,
+                width: 48,
+                height: 48,
+            },
+            visual_bounds_px: None,
+        }),
         targeting: TargetingRule::None,
-        max_distance_from_hall_px: Some(1500),
+        max_distance_from_hall_px: None,
         behavior: DeploymentBehavior::Wall,
     },
     ItemBuildingDefinition {
@@ -551,6 +559,7 @@ pub struct GameCatalog {
     pub buildings: &'static [BuildingDefinition],
     pub items: &'static [ItemDefinition],
     pub item_buildings: &'static [ItemBuildingDefinition],
+    pub wall_rules: crate::WallRules,
 }
 
 pub fn game_catalog() -> GameCatalog {
@@ -559,6 +568,7 @@ pub fn game_catalog() -> GameCatalog {
         buildings: BUILDING_DEFINITIONS,
         items: ITEM_DEFINITIONS,
         item_buildings: ITEM_BUILDING_DEFINITIONS,
+        wall_rules: crate::WALL_RULES,
     }
 }
 

@@ -96,7 +96,7 @@ Client tests and the production build run in the repository-root [GitHub Actions
 
 The in-game sidebar loads the server catalog and shows Wall Research/Factory prices, prerequisites and affordability. Personal cash appears in the HUD. Choose a building, move the pointer over the world, and click to fix its tile anchor. **Confirm placement** or **Enter** sends the purchase; **Cancel placement**, **Escape**, or right-click returns to play. Gold territory borders and a compact map show where the town can build. Green/red/amber previews explain clear, invalid or partially unseen footprints; the server remains authoritative.
 
-**Inspect & demolish** selects buildings in the world or the town-wide infrastructure list. The inspector shows original-price refunds and offers confirm/keep controls. Townhalls and foreign infrastructure are protected. Research demolition leaves existing factories valid. Factory production and deployment arrive in Phase 4.
+**Inspect & demolish** selects buildings in the world or the town-wide infrastructure list. The inspector shows original-price refunds and offers confirm/keep controls. Townhalls and foreign infrastructure are protected. Research demolition leaves existing factories valid and producing.
 
 Movement/turning remains available with the canvas focused, but Space/mouse firing is disabled in tool modes. Tool changes clear held input. A timed-out/unconfirmed command is saved per participation in tab `sessionStorage`; **Retry saved request** reuses its exact ID and payload, including after reload/resume. New games and confirmed terminal departures clear it. Cash is never changed optimistically or taken from a replay's historical balance.
 
@@ -105,6 +105,10 @@ Update the gateway together with the client: the UI requires its town-wide `owne
 For browser verification, first run `npx playwright install chromium` from this directory, then `npm run test:browser`. The five Chromium tests mock Auth0 and game/catalog responses, so they need no real account or running Rust services. CI installs Chromium automatically and uploads failure traces/screenshots. TypeScript checking includes the browser tests and their configuration.
 
 [Phase 3d acceptance](../PHASE3D.md) also runs `tests/phase3-live.spec.ts` against real gateway/conductor/cell/PostgreSQL/NATS services. Its Rust fixture supplies the gateway URL, signed fixture ID token and Vite port; only the external Auth0 login UI is replaced. The integration CI job runs this additional scenario automatically. Live and mocked browser diagnostics use separate `test-results/live/` and `test-results/mocked/` directories.
+
+### Wall production and deployment (Phase 4)
+
+Watch the factory's progress in the world or under **Nearby Wall Factories**. When the gold pickup appears, approach the factory forecourt and choose **Collect Wall**. If all six slots are occupied, the Wall stays at the factory. Select a Wall in **Field inventory**, click a nearby ground tile to fix the preview, and choose **Confirm Wall deployment** (or press Enter). Escape or right-click cancels. The slot empties only after the server places the Wall.
 
 ## Structure
 
@@ -136,4 +140,4 @@ Catalog version 2 snapshots include `buildings`, with instance IDs, ownership, h
 
 Run the separate `twz-migrate up` deployment step before installing the lifecycle protocol. Rebuild/restart conductor, gateway and all cells together when that protocol changes; no additional frontend .env settings are needed. See [PHASE2.md](../PHASE2.md) for checkpoint behavior/lifecycle fencing and [DEPLOYMENT.md](../DEPLOYMENT.md) for migration and workload responsibilities.
 
-These are domain/state foundations; construction, production, pickups and inventory controls are later phases. See the server suite's `PHASE1.md` for authority boundaries and the future teammate/assist reward model.
+See the server suite's `PHASE1.md` for the domain foundations, authority boundaries and future teammate/assist reward model.

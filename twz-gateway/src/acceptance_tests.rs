@@ -981,3 +981,145 @@ async fn phase3_acceptance_browser_builds_through_real_services() -> Result<()> 
     );
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires isolated PostgreSQL/NATS and built service binaries"]
+async fn phase4_acceptance_produces_collects_and_deploys_a_wall() -> Result<()> {
+    let suite = Suite::new("phase4-walls", 55000).await?;
+    let (mut client, id, town) = suite.start().await?;
+    frame(&mut client, "economy_state", |v| {
+        v["cash"].as_u64().unwrap_or(0) >= 55000
+    })
+    .await?;
+    let research = research(&town);
+    send(&mut client, &research).await?;
+    let result = outcome(&mut client, &research).await?;
+    assert!(result["result"]["error"].is_null(), "{result}");
+    let factory = ConstructionCommand::PlaceBuilding {
+        request_id: ClientId::new_v4(),
+        building_type: BuildingType::WallFactory,
+        origin_tile: IVec2 {
+            x: town.hall.origin.x,
+            y: town.hall.origin.y - 3,
+        },
+    };
+    send(&mut client, &factory).await?;
+    let result = outcome(&mut client, &factory).await?;
+    assert!(result["result"]["error"].is_null(), "{result}");
+    let factory_id = result["result"]["building_id"]
+        .as_str()
+        .context("missing factory ID")?
+        .to_owned();
+
+    // A read-only readiness wait consumes real snapshots and keeps the gateway
+    // heartbeat alive across the catalog's full production interval.
+    let output_id = tokio::time::timeout(Duration::from_secs(40), async {
+        let mut ping = tokio::time::interval(Duration::from_secs(5));
+        loop {
+            tokio::select! {
+                _ = ping.tick() => client.send(TMsg::Text(r#"{"type":"ping"}"#.into())).await?,
+                msg = client.next() => {
+                    if let TMsg::Text(text) = msg.context("closed waiting for output")?? {
+                        let value: serde_json::Value = serde_json::from_str(&text)?;
+                        if let Some(output) = value["buildings"].as_array().into_iter().flatten()
+                            .find(|b| b["id"] == factory_id && b["production"]["state"] == "output_ready")
+                            .and_then(|b| b["production"]["item"]["id"].as_str()) {
+                            return Ok::<EntityId, anyhow::Error>(output.parse()?);
+                        }
+                    }
+                }
+            }
+        }
+    }).await.context("factory did not produce its Wall")??;
+    let collect = WallCommand::CollectWall {
+        request_id: ClientId::new_v4(),
+        factory_id: factory_id.parse()?,
+        item_id: output_id,
+    };
+    assert_eq!(
+        wall_outcome(&mut client, &collect).await?["result"]["error"],
+        "out_of_reach"
+    );
+    let h = town.hall.origin;
+    let place_player = |tile| {
+        suite.nats.publish(
+            subj_cell_spawn(&town.hall.cell),
+            serde_json::to_vec(&SpawnPlayerAt {
+                player_id: id,
+                tile,
+            })
+            .unwrap()
+            .into(),
+        )
+    };
+    place_player(IVec2 {
+        x: h.x + 1,
+        y: h.y - 1,
+    })
+    .await?;
+    frame(&mut client, "state", |v| {
+        v["players"][0][2]
+            .as_f64()
+            .is_some_and(|y| y < f64::from(h.y) * f64::from(TILE_PX))
+    })
+    .await?;
+    assert!(wall_outcome(&mut client, &collect).await?["result"]["error"].is_null());
+    assert_eq!(
+        wall_outcome(&mut client, &collect).await?["result"]["error"],
+        "output_unavailable"
+    );
+    frame(&mut client, "state", |v| {
+        v["self_state"]["inventory"]["slots"][0]["id"] == output_id.to_string()
+            && v["buildings"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|b| b["id"] == factory_id && b["production"]["state"] == "producing")
+    })
+    .await?;
+
+    place_player(IVec2 { x: h.x + 3, y: h.y }).await?;
+    frame(&mut client, "state", |v| {
+        v["players"][0][1]
+            .as_f64()
+            .is_some_and(|x| x >= f64::from(h.x + 3) * f64::from(TILE_PX))
+    })
+    .await?;
+    let deploy = WallCommand::DeployWall {
+        request_id: ClientId::new_v4(),
+        slot: 0,
+        item_id: output_id,
+        origin_tile: IVec2 {
+            x: h.x + 4,
+            y: h.y - 1,
+        },
+    };
+    assert!(wall_outcome(&mut client, &deploy).await?["result"]["error"].is_null());
+    frame(&mut client, "state", |v| {
+        v["self_state"]["inventory"]["slots"][0].is_null()
+            && v["deployments"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|w| w["id"] == output_id.to_string())
+    })
+    .await?;
+    client
+        .send(TMsg::Text(r#"{"type":"quit_game"}"#.into()))
+        .await?;
+    frame(&mut client, "game_quit_ack", |_| true).await?;
+    Ok(())
+}
+
+async fn wall_outcome(
+    client: &mut BackendSocket,
+    command: &WallCommand,
+) -> Result<serde_json::Value> {
+    client
+        .send(TMsg::Text(serde_json::to_string(command)?))
+        .await?;
+    frame(client, "wall_result", |v| {
+        v["result"]["request_id"] == command.request_id().to_string()
+    })
+    .await
+}

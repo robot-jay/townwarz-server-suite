@@ -10,7 +10,7 @@
 | Phase 3b — Server economy and construction | Implemented; see [PHASE3B.md](PHASE3B.md) |
 | Phase 3c — React construction UI | Implemented; see [PHASE3C.md](PHASE3C.md) |
 | Phase 3d — Integration verification and acceptance | Complete; see [PHASE3D.md](PHASE3D.md) |
-| Phase 4 — First production/inventory/deployment loop | Next phase |
+| Phase 4 — First production/inventory/deployment loop | Implemented; see [rules and scope](#phase-4--complete-the-first-productioninventorydeployment-loop) |
 | Phases 5–8 | Planned |
 
 Descriptions of the former "current" implementation in the original Phase 1–2 sections are historical starting-point context. Their completion documents describe the implemented behavior. Phase 3a below records the subsequent decisions that refine the original plan.
@@ -234,6 +234,8 @@ Add:
 
 **Goal:** Deliver Walls as the first complete playable branch.
 
+**Status:** Implemented on the town's authoritative cell. Catalog version 3 exposes the recipe, pickup range, and placement geometry. Deploy the updated gateway, cell servers, and web client together; no new database migration is needed.
+
 ### Factory Production
 
 Implement explicit factory states:
@@ -243,6 +245,8 @@ Implement explicit factory states:
 Use simulation deadlines for production and expose progress to clients.
 
 A full factory stops producing additional items until its output is collected.
+
+Wall Factories start a 30-second cycle once their purchase commits. The cell publishes the deadline or the exact ready item with the visible factory. Emptying the output starts a new 30-second cycle; a full output does not accumulate extra production.
 
 Per Phase 3a, research presence gates factory purchases, not continued operation: an existing factory remains valid and may produce after its research building is voluntarily demolished.
 
@@ -260,9 +264,13 @@ Pickup must atomically:
 
 If inventory is full, the item stays available. If two players reach it together, only one receives it.
 
+The living Mayor can collect from their own town's factory within 48 world pixels of the pickup marker at the front of the factory. `collect_wall` identifies the factory and the exact output item; a duplicate or stale command cannot collect the following output. The inventory is private to the player. As before, combat death clears it.
+
 ### Wall Deployment
 
 Consume the selected Wall item only after placement succeeds. Validate its actual inventory type, footprint, placement range, and obstruction.
+
+`deploy_wall` supplies the slot, the exact held item ID, and a top-left tile anchor. The Wall reserves one solid ground tile in the Mayor's territory, with its center within 96 world pixels of the Mayor. It cannot overlap a building reservation (including a forecourt), another Wall, or a living player. It blocks movement and hostile projectiles but takes no damage in Phase 4. A rejected deployment leaves the inventory unchanged.
 
 ### React Work
 
@@ -278,6 +286,10 @@ Consume the selected Wall item only after placement succeeds. Validate its actua
 Earn cash → Build research → Build factory → Wait → Collect Wall → Deploy Wall → Empty inventory slot.
 
 This is the best first milestone because it proves all three concepts together.
+
+**Recovery scope:** Factory output and deployed Walls live in the authoritative cell's simulation. Ordinary reconnect uses the existing player inventory checkpoint; game end removes Walls and factory output. Durable purchases and demolition retain the Phase 3 guarantees, but factory progress restarts and deployed Walls are lost on cell restart. Crash-consistent transfers and cross-cell visibility/coordination remain Phase 6 work.
+
+The CI integration job runs `phase4_acceptance` using signed fixture authentication and isolated PostgreSQL/NATS. The mocked Chromium suite covers readiness, full-inventory feedback, and Wall placement controls.
 
 ---
 

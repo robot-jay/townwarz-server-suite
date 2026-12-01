@@ -4,6 +4,8 @@ import type { useGameConnection } from './useGameConnection';
 import { useBuildingCatalog } from './useBuildingCatalog';
 import { CONSTRUCTION_TYPES, catalogLock, formatCash, previewPlacement, refundFor, rejectionMessage,
   type ConstructibleType, type TilePoint } from './construction';
+import { INVENTORY_SLOTS } from './domain';
+import { factoryStatus, previewWall, wallGeometry } from './walls';
 
 export function ConstructionWorkspace({ game, children }: { game: ReturnType<typeof useGameConnection>; children: ReactNode }) {
   const { catalog, error: catalogError, loading, retry } = useBuildingCatalog(game.catalogVersion);
@@ -12,19 +14,28 @@ export function ConstructionWorkspace({ game, children }: { game: ReturnType<typ
   const [target, setTarget] = useState<TilePoint | null>(null);
   const [locked, setLocked] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedWall, setSelectedWall] = useState<{ slot: number; itemId: string } | null>(null);
   const [demolitionConfirm, setDemolitionConfirm] = useState(false);
   const workspace = useRef<HTMLDivElement>(null);
   const pending = game.constructionCommands.pending;
   const notice = game.constructionCommands.notice;
-  const blocked = !!pending || game.quitting;
+  const blocked = !!pending || game.wallPending || game.quitting;
   const snapshot = game.snapshot.current;
   const economy = game.economy;
   const definition = catalog?.buildings.find(b => b.building_type === buildingType) ?? null;
+  const wall = wallGeometry(catalog);
+  const slots = snapshot?.self_state?.inventory.slots;
+  const inventoryFull = !!slots && slots.every(Boolean);
+  const selectedWallAvailable = !!selectedWall && slots?.[selectedWall.slot]?.id === selectedWall.itemId
+    && slots[selectedWall.slot]?.item_type === 'wall';
+  const factories = snapshot?.buildings?.filter(b => b.building_type === 'wall_factory'
+    && b.ownership?.game_id === snapshot.self_state?.identity.game_id) ?? [];
   const selectedRecord = economy?.owned_buildings.find(r => r.building.id === selectedId);
   const selectedView = snapshot?.buildings?.find(b => b.id === selectedId);
   const selected = selectedRecord?.building ?? selectedView;
   const selectedDefinition = catalog?.buildings.find(b => b.building_type === selected?.building_type);
   const preview = definition && target && snapshot && economy && catalog ? previewPlacement(definition, target, snapshot, economy, catalog) : null;
+  const wallPreview = wall && target && snapshot && economy && catalog ? previewWall(wall, target, snapshot, economy, catalog) : null;
   const actorReason = !economy || !snapshot?.construction ? 'Waiting for authoritative construction state…'
     : !snapshot.construction.can_construct ? rejectionMessage(snapshot.construction.reason) || 'Construction is unavailable.' : null;
   const demolitionReason = actorReason ?? (selected?.building_type === 'town_hall' ? 'Townhalls cannot be demolished.'
@@ -40,7 +51,7 @@ export function ConstructionWorkspace({ game, children }: { game: ReturnType<typ
   }, []);
   const cancel = useCallback(() => {
     if (blocked) return;
-    setMode('play'); setTarget(null); setLocked(false); setSelectedId(null); setDemolitionConfirm(false); focusWorld();
+    setMode('play'); setTarget(null); setLocked(false); setSelectedWall(null); setSelectedId(null); setDemolitionConfirm(false); focusWorld();
   }, [blocked, focusWorld]);
   const onTarget = useCallback((point: TilePoint, fix: boolean) => {
     if (blocked) return;
@@ -53,18 +64,31 @@ export function ConstructionWorkspace({ game, children }: { game: ReturnType<typ
   }, [blocked]);
   const confirm = useCallback(() => {
     const current = game.snapshot.current;
-    if (blocked || mode !== 'place' || !definition || !target || !current || !economy || !catalog) return;
+    if (blocked || !target || !current || !economy || !catalog) return;
+    if (mode === 'deploy' && wall && selectedWall) {
+      const currentItem = current.self_state?.inventory.slots[selectedWall.slot];
+      if (currentItem?.id !== selectedWall.itemId || currentItem.item_type !== 'wall'
+        || previewWall(wall, target, current, economy, catalog).state === 'invalid') return;
+      if (game.submitWall({ type: 'deploy_wall', item_id: selectedWall.itemId, slot: selectedWall.slot, origin_tile: target })) setLocked(true);
+      return;
+    }
+    if (mode !== 'place' || !definition) return;
     if (previewPlacement(definition, target, current, economy, catalog).state === 'invalid') return;
     setLocked(true);
     game.submitConstruction({ type: 'place_building', building_type: definition.building_type as ConstructibleType, origin_tile: target });
-  }, [blocked, mode, definition, target, economy, catalog, game]);
+  }, [blocked, mode, definition, wall, selectedWall, target, economy, catalog, game]);
   useEffect(() => {
     if (notice?.kind === 'success') {
       setMode('play'); setTarget(null); setLocked(false); setSelectedId(null); setDemolitionConfirm(false);
     }
   }, [notice]);
+  useEffect(() => {
+    if (game.wallNotice?.action === 'deploy_wall' && !game.wallNotice.error) {
+      setMode('play'); setTarget(null); setLocked(false); setSelectedWall(null); focusWorld();
+    }
+  }, [game.wallNotice, focusWorld]);
 
-  const tool: CanvasTool = { mode, definition, target, locked, selectedId, economy, catalog, onTarget, onSelect, onCancel: cancel, onConfirm: confirm };
+  const tool: CanvasTool = { mode, definition, wall, target, locked, selectedId, economy, catalog, onTarget, onSelect, onCancel: cancel, onConfirm: confirm };
   const territory = economy?.territory;
   const me = snapshot?.players.find(p => p[0] === snapshot.me);
   const ownTown = snapshot?.towns?.find(town => town.mayor_player_id === game.playerId);
@@ -72,7 +96,7 @@ export function ConstructionWorkspace({ game, children }: { game: ReturnType<typ
     <div className="viewport">
       <GameCanvas snapshot={game.snapshot} input={game.input} tool={tool} />
       {children}
-      {mode !== 'play' && <div className="tool-mode-label">{mode === 'place' ? 'PLACEMENT MODE' : 'INSPECTION MODE'} · FIRING DISABLED</div>}
+      {mode !== 'play' && <div className="tool-mode-label">{mode === 'deploy' ? 'WALL DEPLOYMENT' : mode === 'place' ? 'PLACEMENT MODE' : 'INSPECTION MODE'} · FIRING DISABLED</div>}
     </div>
     <aside className="construction-panel" aria-label="Town construction" onKeyDown={event => {
       if (event.key === 'Escape' && mode !== 'play') { event.preventDefault(); event.stopPropagation(); cancel(); }
@@ -106,7 +130,7 @@ export function ConstructionWorkspace({ game, children }: { game: ReturnType<typ
                 <span className="building-price">{formatCash(building.cost)}<small>CASH</small></span>
               </button>
               <p id={`${type}-help`} className={lock ? 'building-lock' : 'field-help'}>{lock ?? (type === 'wall_research'
-                ? 'Required to purchase new Wall Factories.' : 'Infrastructure only. Wall production arrives in Phase 4.')}</p>
+                ? 'Required to purchase new Wall Factories.' : 'Produces one Wall at a time. Collect it at the factory forecourt.')}</p>
             </div>;
           })}
         </div>
@@ -125,6 +149,54 @@ export function ConstructionWorkspace({ game, children }: { game: ReturnType<typ
           <p className="field-help">Enter confirms · Escape or right-click cancels. Cash changes only after the server commits.</p>
         </section>}
       </>}
+      {catalog?.wall_rules && wall && <section className="wall-workspace" aria-label="Wall production and inventory">
+        <h3>Field inventory</h3>
+        <div className="inventory-slots" aria-label="Six-slot inventory">
+          {Array.from({ length: INVENTORY_SLOTS }, (_, slot) => {
+            const item = slots?.[slot];
+            const name = item?.item_type === 'wall' ? 'Wall' : item?.item_type ?? 'Empty';
+            return <button key={slot} className="secondary" disabled={blocked || item?.item_type !== 'wall'}
+              aria-label={`Slot ${slot + 1}: ${name}`} aria-pressed={mode === 'deploy' && selectedWall?.slot === slot && selectedWallAvailable}
+              onClick={() => {
+                if (item?.item_type !== 'wall') return;
+                game.dismissWallNotice(); setSelectedWall({ slot, itemId: item.id }); setMode('deploy');
+                setSelectedId(null); setTarget(null); setLocked(false); setDemolitionConfirm(false); focusWorld();
+              }}><small>{slot + 1}</small>{name}</button>;
+          })}
+        </div>
+        {inventoryFull && <p className="construction-restriction">Inventory is full. Deploy a Wall to free a slot.</p>}
+        {game.wallNotice && <div className={`construction-notice ${game.wallNotice.error ? 'error' : 'success'}`}
+          role={game.wallNotice.error ? 'alert' : 'status'}><p>{game.wallNotice.text}</p>
+          <button className="text-button" onClick={game.dismissWallNotice}>Dismiss</button>
+        </div>}
+        {game.wallPending && <p role="status">Waiting for the Wall action…</p>}
+        {mode === 'deploy' && <section className="placement-controls" aria-label="Wall placement controls">
+          <h3>Deploy Wall</h3>
+          <p className="field-help">Choose a nearby ground tile. Click to fix the anchor. Enter confirms; Escape cancels.</p>
+          <p className={`placement-feedback ${wallPreview?.state ?? 'unknown'}`} role="status">
+            {!selectedWallAvailable ? 'The selected slot no longer contains that Wall.' : wallPreview?.message ?? 'Choose a position to preview the Wall.'}
+          </p>
+          <div className="construction-actions">
+            <button className="primary" disabled={blocked || !selectedWallAvailable || !wallPreview || wallPreview.state === 'invalid'} onClick={confirm}>Confirm Wall deployment</button>
+            <button className="secondary" disabled={blocked} onClick={cancel}>Cancel Wall deployment</button>
+          </div>
+          {locked && <button className="text-button" disabled={blocked} onClick={() => { setLocked(false); focusWorld(); }}>Move anchor</button>}
+        </section>}
+        <h3>Nearby Wall Factories</h3>
+        {factories.length === 0 && <p className="field-help">Approach a Wall Factory to check its output.</p>}
+        {snapshot && factories.map(factory => {
+          const output = factoryStatus(factory, snapshot, catalog);
+          if (!output) return null;
+          return <div className="factory-output" key={factory.id}>
+            <strong>Wall Factory · {factory.origin_tile.x}, {factory.origin_tile.y}</strong>
+            {output.ready ? <><p>Wall ready.{!output.inReach && ' Approach the pickup in the forecourt.'}</p>
+              <button className="secondary" disabled={blocked || !output.inReach || !!actorReason}
+                onClick={() => output.itemId && game.submitWall({ type: 'collect_wall', factory_id: factory.id, item_id: output.itemId })}>Collect Wall</button>
+            </> : <><label htmlFor={`factory-${factory.id}`}>Producing Wall · {Math.floor(output.progress * 100)}%</label>
+              <progress id={`factory-${factory.id}`} max={1} value={output.progress} /></>}
+          </div>;
+        })}
+      </section>}
       <section className="building-management" aria-label="Building management">
         <button className="secondary inspect-toggle" disabled={blocked} aria-pressed={mode === 'select'} onClick={() => {
           if (mode === 'select') { cancel(); return; }

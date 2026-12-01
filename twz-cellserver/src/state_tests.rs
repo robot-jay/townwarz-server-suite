@@ -14,6 +14,245 @@ fn item(id: ClientId, identity: &GameIdentity) -> ItemInstance {
     }
 }
 
+#[test]
+fn committed_factory_makes_one_exact_output_and_only_successful_pickup_restarts_it() {
+    use twz_shared::*;
+    let town = Town {
+        id: "wall-town".into(),
+        name: "Wall Town".into(),
+        hall: hall_for_slot(0),
+        created_at_ms: 1,
+        mayor_player_id: Uuid::new_v4(),
+    };
+    let id = town.mayor_player_id;
+    let identity = GameIdentity::mayor(id, town.id.clone());
+    let mut world = World::default();
+    assert!(world.attach_player(id, Some(town.clone()), identity.clone()));
+    let mut state = EconomyState {
+        authority: Some("home".into()),
+        cash: 55000,
+        ..Default::default()
+    };
+    let purchase = |state: &EconomyState, building_type, x, y| {
+        let command = ConstructionCommand::PlaceBuilding {
+            request_id: Uuid::new_v4(),
+            building_type,
+            origin_tile: IVec2 { x, y },
+        };
+        (
+            command.clone(),
+            state.plan(&town, &command).unwrap().0.unwrap(),
+        )
+    };
+    let (_, research) = purchase(&state, BuildingType::WallResearch, 13, 16);
+    state.buildings.push(research);
+    let (command, factory) = purchase(&state, BuildingType::WallFactory, 16, 13);
+    let factory_id = factory.building.id;
+    world
+        .prepare_construction(
+            ConstructionPreparation {
+                projection: EconomyProjection::new(town.clone(), &state),
+                command,
+                candidate: Some(factory.clone()),
+            },
+            "home",
+        )
+        .unwrap();
+    world.buildings.advance_factories(u64::MAX);
+    assert_eq!(world.buildings.buildings[&factory_id].production, None);
+
+    state.buildings.push(factory);
+    state.revision += 1;
+    world.apply_economy(EconomyProjection::new(town.clone(), &state), "home", None);
+    let Some(ProductionState::Producing {
+        ready_at_ms: deadline,
+    }) = world.buildings.buildings[&factory_id].production
+    else {
+        panic!("factory not started")
+    };
+    world.buildings.advance_factories(deadline - 1);
+    assert_eq!(
+        world.buildings.buildings[&factory_id].production,
+        Some(ProductionState::Producing {
+            ready_at_ms: deadline
+        })
+    );
+    world.buildings.advance_factories(deadline);
+    let Some(ProductionState::OutputReady { item: output }) =
+        world.buildings.buildings[&factory_id].production.clone()
+    else {
+        panic!("no Wall at deadline")
+    };
+    assert_eq!(output.item_type, ItemType::Wall);
+    assert_eq!(output.source_building_id, Some(factory_id));
+
+    // Taking down research and replaying projections cannot restart a full factory.
+    state
+        .buildings
+        .retain(|record| record.building.id == factory_id);
+    state.revision += 1;
+    world.apply_economy(EconomyProjection::new(town.clone(), &state), "home", None);
+    world.buildings.advance_factories(deadline + 90000);
+    assert_eq!(
+        world.buildings.buildings[&factory_id].production,
+        Some(ProductionState::OutputReady {
+            item: output.clone()
+        })
+    );
+
+    let collect = || WallCommand::CollectWall {
+        request_id: Uuid::new_v4(),
+        factory_id,
+        item_id: output.id,
+    };
+    let now = deadline + 90000;
+    assert_eq!(
+        world.handle_wall(id, collect(), now),
+        Err(WallError::OutOfReach)
+    );
+    let player = world.players.get_mut(&id).unwrap();
+    (player.x, player.y) = (816.0, 736.0);
+    player.hp = 0;
+    assert_eq!(
+        world.handle_wall(id, collect(), now),
+        Err(WallError::NotAlive)
+    );
+    let player = world.players.get_mut(&id).unwrap();
+    player.hp = 100;
+    player
+        .game
+        .inventory
+        .slots
+        .fill_with(|| Some(item(id, &identity)));
+    assert_eq!(
+        world.handle_wall(id, collect(), now),
+        Err(WallError::InventoryFull)
+    );
+    assert_eq!(
+        world.buildings.buildings[&factory_id].production,
+        Some(ProductionState::OutputReady {
+            item: output.clone()
+        })
+    );
+    world.players.get_mut(&id).unwrap().game.inventory.slots[2] = None;
+    world.handle_wall(id, collect(), now).unwrap();
+    assert_eq!(
+        world.players[&id].game.inventory.slots[2],
+        Some(output.clone())
+    );
+    assert_eq!(
+        world.handle_wall(id, collect(), now),
+        Err(WallError::OutputUnavailable)
+    );
+    let next = now
+        + BuildingType::WallFactory
+            .definition()
+            .production
+            .unwrap()
+            .duration_ms
+            .unwrap();
+    world.buildings.advance_factories(next);
+    assert_eq!(
+        world.handle_wall(id, collect(), next),
+        Err(WallError::OutputUnavailable),
+        "a repeated request cannot collect the next output"
+    );
+    state.buildings.clear();
+    state.revision += 1;
+    world.apply_economy(EconomyProjection::new(town, &state), "home", None);
+    assert!(!world.buildings.buildings.contains_key(&factory_id));
+    assert_eq!(world.players[&id].game.inventory.slots[2], Some(output));
+}
+
+#[test]
+fn deployment_checks_exact_slot_and_placement_then_reserves_collision_until_game_end() {
+    use twz_shared::*;
+    let id = Uuid::new_v4();
+    let town = Town {
+        id: "wall-town".into(),
+        name: "Wall Town".into(),
+        hall: hall_for_slot(0),
+        created_at_ms: 1,
+        mayor_player_id: id,
+    };
+    let identity = GameIdentity::mayor(id, town.id.clone());
+    let mut world = World::default();
+    world.attach_player(id, Some(town.clone()), identity.clone());
+    world.apply_economy(
+        EconomyProjection::new(
+            town.clone(),
+            &EconomyState {
+                authority: Some("home".into()),
+                ..Default::default()
+            },
+        ),
+        "home",
+        None,
+    );
+    let held = item(id, &identity);
+    world.players.get_mut(&id).unwrap().game.inventory.slots[4] = Some(held.clone());
+    let deploy = |slot, item_id, x, y| WallCommand::DeployWall {
+        request_id: Uuid::new_v4(),
+        slot,
+        item_id,
+        origin_tile: IVec2 { x, y },
+    };
+    assert_eq!(
+        world.handle_wall(id, deploy(4, held.id, 15, 19), 1),
+        Err(WallError::InvalidSlot)
+    );
+    let wall = ItemInstance {
+        item_type: ItemType::Wall,
+        ..held
+    };
+    world.players.get_mut(&id).unwrap().game.inventory.slots[4] = Some(wall.clone());
+    for (command, error) in [
+        (deploy(6, wall.id, 15, 19), WallError::InvalidSlot),
+        (deploy(4, Uuid::new_v4(), 15, 19), WallError::InvalidSlot),
+        (deploy(4, wall.id, -1, 19), WallError::OutsideTerritory),
+        (deploy(4, wall.id, 12, 19), WallError::OutOfReach),
+        (deploy(4, wall.id, 17, 18), WallError::PlayerObstruction),
+        (deploy(4, wall.id, 18, 18), WallError::Occupied),
+    ] {
+        assert_eq!(world.handle_wall(id, command, 1), Err(error));
+        assert_eq!(
+            world.players[&id].game.inventory.slots[4],
+            Some(wall.clone())
+        );
+    }
+    world
+        .handle_wall(id, deploy(4, wall.id, 15, 19), 1)
+        .unwrap();
+    assert!(world.players[&id].game.inventory.slots[4].is_none());
+    assert_eq!(
+        world.handle_wall(id, deploy(4, wall.id, 15, 19), 1),
+        Err(WallError::InvalidSlot)
+    );
+    let path = ((710.0, 936.0), (778.0, 936.0));
+    assert!(world
+        .buildings
+        .blocks_segment(path.0, path.1, Some("enemy")));
+    assert!(!world
+        .buildings
+        .blocks_segment(path.0, path.1, Some(&town.id)));
+    let (mut x, mut y) = (744.0, 936.0);
+    world.buildings.push_circle(&mut x, &mut y, PLAYER_RADIUS);
+    assert_ne!((x, y), (744.0, 936.0));
+    let new_wall = ItemInstance {
+        id: Uuid::new_v4(),
+        ..wall
+    };
+    world.players.get_mut(&id).unwrap().game.inventory.slots[4] = Some(new_wall.clone());
+    assert_eq!(
+        world.handle_wall(id, deploy(4, new_wall.id, 15, 19), 1),
+        Err(WallError::Occupied)
+    );
+    world.end_game(id);
+    assert!(!world
+        .buildings
+        .blocks_segment(path.0, path.1, Some("enemy")));
+}
+
 fn credit(id: ClientId, identity: &GameIdentity) -> DamageAttribution {
     DamageAttribution {
         source_entity_id: id,
@@ -236,7 +475,7 @@ fn rejected_or_unrelated_handoff_ack_cannot_delete_the_wallet() {
 fn ending_a_game_removes_assets_and_stale_directory_cannot_reclaim_its_hall() {
     use twz_shared::{
         hall_entity_id, BuildingInstance, BuildingType, DeployedState, Health,
-        ItemBuildingInstance, ItemBuildingType, WorldPoint,
+        ItemBuildingInstance, ItemBuildingType, ProductionState, WorldPoint,
     };
     let id = Uuid::new_v4();
     let identity = GameIdentity::mayor(id, "town-a".into());
@@ -265,36 +504,49 @@ fn ending_a_game_removes_assets_and_stale_directory_cannot_reclaim_its_hall() {
                 current: 255,
                 maximum: 255,
             },
-            production: None,
+            production: Some(ProductionState::OutputReady {
+                item: item(id, &identity),
+            }),
         })
         .unwrap();
-    let pickup = item(id, &identity);
-    world.buildings.items.insert(pickup.id, pickup);
     let deployment_id = Uuid::new_v4();
-    world.buildings.deployments.insert(
-        deployment_id,
-        ItemBuildingInstance {
-            id: deployment_id,
-            item_building_type: ItemBuildingType::Wall,
-            ownership: owner,
-            position: WorldPoint {
-                x: 1000.0,
-                y: 1000.0,
+    let wall_tile = IVec2 { x: 16, y: 19 };
+    world
+        .buildings
+        .insert_wall(
+            ItemBuildingInstance {
+                id: deployment_id,
+                item_building_type: ItemBuildingType::Wall,
+                ownership: owner,
+                position: WorldPoint {
+                    x: wall_tile.x as f32 * TILE_PX,
+                    y: wall_tile.y as f32 * TILE_PX,
+                },
+                angle_radians: 0.0,
+                health: Health {
+                    current: 100,
+                    maximum: 100,
+                },
+                behavior: DeployedState::Wall,
             },
-            angle_radians: 0.0,
-            health: Health {
-                current: 100,
-                maximum: 100,
-            },
-            behavior: DeployedState::Wall,
-        },
-    );
+            wall_tile,
+            |_, _| true,
+        )
+        .unwrap();
     let old_request = Instant::now();
     let saved = world.players[&id].handoff_state(id);
     world.end_game(id);
     world.sync_towns(vec![town.clone()], old_request);
     assert!(!world.buildings.buildings.contains_key(&factory_id));
-    assert!(world.buildings.items.is_empty() && world.buildings.deployments.is_empty());
+    assert!(world
+        .buildings
+        .deployment_views(WorldRect {
+            x: 0.0,
+            y: 0.0,
+            width: CELL_W,
+            height: CELL_W,
+        })
+        .is_empty());
     assert!(!world.adopt_handoff(saved));
     let hall = &world.buildings.buildings[&hall_entity_id(town.hall.origin)];
     assert!(hall.ownership.is_none());
